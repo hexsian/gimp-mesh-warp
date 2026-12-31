@@ -8,7 +8,7 @@
         $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
  *
  * BUILD (Windows MinGW-w64 / MSYS2 UCRT64; needs mingw-w64-ucrt-x86_64-gtk3):
-	gcc -O3 -shared -Wl,--export-all-symbols -DMW_HAVE_GTK \
+	gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -Wl,--export-all-symbols -DMW_HAVE_GTK \
 	    -I. mesh-warp.c -o mesh-warp.dll \
 	    $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
  *

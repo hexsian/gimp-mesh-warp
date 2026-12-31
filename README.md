@@ -6,11 +6,7 @@ https://github.com/hexsian/gimp-mesh-warp/releases
 
 Demo: 
 
-
-
-https://github.com/user-attachments/assets/8ab8e44b-5e2f-4673-9d15-a96c6f7877ff
-
-
+https://github.com/user-attachments/assets/8fe7900e-7de2-4509-82cb-0e841ce57e48
 
 ---
 
@@ -247,7 +243,7 @@ Without the watcher (no GTK needed), drop `-DMW_HAVE_GTK`, `-Wl,-z,nodelete` and
 > **Important**: On Windows, you must pass `-Wl,--export-all-symbols` so that Python `ctypes` can access the preview rendering functions. The preview is multithreaded through the Windows thread pool, so no `libgomp-1.dll` is needed:
 
 ```bash
-gcc -O3 -shared -Wl,--export-all-symbols -DMW_HAVE_GTK -I. mesh-warp.c -o mesh-warp.dll \
+gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -Wl,--export-all-symbols -DMW_HAVE_GTK -I. mesh-warp.c -o mesh-warp.dll \
     $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
 ```
 
