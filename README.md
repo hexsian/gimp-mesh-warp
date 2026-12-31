@@ -60,7 +60,7 @@ Everything is open source, GPL-3.0 licensed, and the original upstream work is c
 * **Save… / Load…** write and read the whole mesh (grid, split lines, handles, pins, mode) as a resolution-independent JSON file, so a preset made on one image can be applied to another size. Default folder: `~/.local/share/mesh-warp/presets` (platform equivalent of GLib's user data dir). Load is undoable.
 
 ### Preview & navigation
-* **Interactive canvas** with the warp rendered in C (OpenMP when available) at a bounded preview resolution, so huge layers stay responsive.
+* **Interactive canvas** with the warp rendered in C (multithreaded) at a bounded preview resolution, so huge layers stay responsive.
 * **Show Grid** (H), **Ghost Original** (faint un-warped image), checkerboard background.
 * **Opacity** slider fades the warped layer so reference layers show through.
 * **Above / Below reference layers** — `Off`, `Nearest` (closest visible layer) or `Composite` (all visible layers on that side) are drawn un-warped around the warped layer, so you can line a warp up against neighbouring artwork.
@@ -232,7 +232,7 @@ Build dependencies vary by platform: C compiler, `pkg-config`, GLib development 
 ### Build command for Linux (with the fx-click watcher):
 
 ```bash
-gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopenmp \
+gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -pthread \
     -DMW_HAVE_GTK -Wl,-z,nodelete \
     -I. mesh-warp.c -o mesh-warp.so -lm \
     $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
@@ -244,7 +244,7 @@ Without the watcher (no GTK needed), drop `-DMW_HAVE_GTK`, `-Wl,-z,nodelete` and
 
 ### Build command for Windows (MSYS2, with the fx-click watcher):
 
-> **Important**: On Windows, you must pass `-Wl,--export-all-symbols` so that Python `ctypes` can access the preview rendering functions. Drop `-fopenmp` to prevent external dependencies like `libgomp-1.dll`:
+> **Important**: On Windows, you must pass `-Wl,--export-all-symbols` so that Python `ctypes` can access the preview rendering functions. The preview is multithreaded through the Windows thread pool, so no `libgomp-1.dll` is needed:
 
 ```bash
 gcc -O3 -shared -Wl,--export-all-symbols -DMW_HAVE_GTK -I. mesh-warp.c -o mesh-warp.dll \
@@ -252,8 +252,6 @@ gcc -O3 -shared -Wl,--export-all-symbols -DMW_HAVE_GTK -I. mesh-warp.c -o mesh-w
 ```
 
 The Windows build pins the DLL in memory itself, so `-Wl,-z,nodelete` is not used there. Without the watcher, drop `-DMW_HAVE_GTK` and `gtk+-3.0`.
-
-*(If you build with `-fopenmp` for multithreading, you must bundle `libgomp-1.dll` and `libwinpthread-1.dll` alongside `mesh-warp.dll`, otherwise standard Windows GIMP installations will fail to load the library. If GIMP also reports a missing `libgcc_s_seh-1.dll`, add `-static-libgcc`.)*
 
 ### macOS / no-GTK build
 
@@ -285,7 +283,7 @@ See the macOS section above.
 * The Python plugin and the compiled library are from different versions. Rebuild `mesh-warp.so` / `mesh-warp.dll` from the `mesh-warp.c` that matches your `mesh-warp.py`.
 
 **Error: `Could not find module '...mesh-warp.dll' (or one of its dependencies)`.**
-* The DLL was compiled with `-fopenmp`, but the target machine lacks `libgomp-1.dll`. Recompile the DLL without `-fopenmp` (recommended for distribution) or copy `libgomp-1.dll` into the plug-ins directory next to `mesh-warp.dll`.
+* The DLL depends on a library the target machine lacks. Older builds made with `-fopenmp` need `libgomp-1.dll`: rebuild from the current `mesh-warp.c` without that flag.
 
 **Do I need NumPy installed?**
 * No. Unlike earlier Python-only implementations, all heavy mathematical lifting (bilinear sampling, Laplacian smoothing, Gaussian RBF for puppet pins, Coons tessellation for handles) is computed directly in the C library via `ctypes`.

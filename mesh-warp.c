@@ -2,7 +2,7 @@
  * mesh-warp.c - Optimized GEGL operation & ctypes preview/mesh core.
  *
  * BUILD (Linux / macOS) - with the filter-dialog watcher (recommended):
-    gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopenmp \
+    gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -pthread \
         -DMW_HAVE_GTK -Wl,-z,nodelete \
         -I. mesh-warp.c -o mesh-warp.so -lm \
         $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
@@ -62,13 +62,13 @@ property_string (mode, "Mode", "grid")
 #ifdef MW_HAVE_GTK
 # include <gtk/gtk.h>
 # include <glib/gstdio.h>
-# ifdef _WIN32
-#  include <windows.h>
-# endif
 #endif
 
-#ifdef _OPENMP
-#include <omp.h>
+#ifdef _WIN32
+# define WIN32_LEAN_AND_MEAN
+# include <windows.h>
+#else
+# include <pthread.h>
 #endif
 
 /* ==================================================================
@@ -1030,8 +1030,8 @@ mw_sample_premul_f (const float *buf, const GeglRectangle *need,
     }
 }
 
-/* NOTE: no OpenMP here. GEGL already parallelizes process() at the tile
- * level; adding an inner omp parallel for would oversubscribe cores. */
+/* NOTE: single-threaded on purpose. GEGL already parallelizes process() at
+ * the tile level; more threads here would oversubscribe the cores. */
 static gboolean
 process (GeglOperation       *operation,
          GeglBuffer          *input,
@@ -1236,6 +1236,93 @@ gegl_op_class_init (GeglOpClass *klass)
     NULL);
 }
 
+/* ------------------------------------------------------------------
+ * Multithreading without OpenMP: run fn (ctx, i) for every i in [0, n).
+ * Windows uses the system thread pool; elsewhere helper threads are started
+ * and joined inside the call, so none of them outlives it.  The caller works
+ * too, so a thread that cannot be started is not an error.
+ * ------------------------------------------------------------------ */
+typedef void (*MwTaskFn) (const void *ctx, int i);
+
+#define Mw_MAX_HELPERS 63
+
+typedef struct
+{
+  MwTaskFn     fn;
+  const void   *ctx;
+  int           n;
+  volatile gint next;
+} MwJob;
+
+static void
+mw_job_run (MwJob *job)
+{
+  for (;;)
+    {
+      int i = g_atomic_int_add (&job->next, 1);
+      if (i >= job->n)
+        return;
+      job->fn (job->ctx, i);
+    }
+}
+
+#ifdef _WIN32
+static VOID CALLBACK
+mw_job_work (PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
+{
+  (void) instance;
+  (void) work;
+  mw_job_run (data);
+}
+#else
+static void *
+mw_job_thread (void *data)
+{
+  mw_job_run (data);
+  return NULL;
+}
+#endif
+
+/* max_threads <= 0: one thread per CPU. */
+static void
+mw_parallel_for (int n, int max_threads, MwTaskFn fn, const void *ctx)
+{
+  MwJob job = { fn, ctx, n, 0 };
+  int helpers = (max_threads > 0 ? max_threads : (int) g_get_num_processors ()) - 1;
+
+  if (helpers > n - 1)
+    helpers = n - 1;
+  if (helpers > Mw_MAX_HELPERS)
+    helpers = Mw_MAX_HELPERS;
+
+#ifdef _WIN32
+  PTP_WORK work = helpers > 0 ? CreateThreadpoolWork (mw_job_work, &job, NULL)
+                              : NULL;
+  if (work)
+    for (int i = 0; i < helpers; i++)
+      SubmitThreadpoolWork (work);
+  mw_job_run (&job);
+  if (work)
+    {
+      WaitForThreadpoolWorkCallbacks (work, FALSE);
+      CloseThreadpoolWork (work);
+    }
+#else
+  pthread_t thread[Mw_MAX_HELPERS];
+  int started = 0;
+
+  while (started < helpers &&
+         pthread_create (&thread[started], NULL, mw_job_thread, &job) == 0)
+    started++;
+  mw_job_run (&job);
+  for (int i = 0; i < started; i++)
+    pthread_join (thread[i], NULL);
+#endif
+}
+
+/* Below this much work the loops stay on the calling thread. */
+#define MW_MIN_WORK 4096
+
 /* ==================================================================
  * ctypes-callable utility functions (compiled once; exported).
  * ================================================================== */
@@ -1397,199 +1484,84 @@ mw_composite_ref_band (uint32_t        *dst, int dst_w,
     }
 }
 
-static void
-mw_render_impl (uint32_t       *dst, int dst_w, int dst_h,
-                const uint32_t *src, int src_w, int src_h,
-                const double   *dst_grid,
-                const double   *src_grid,
-                int cols, int rows,
-                double pad_left, double pad_top,
-                double src_scale_x, double src_scale_y,
-                double zoom, double pan_x, double pan_y,
-                int draw_bg, int canvas_w, int canvas_h, int show_checker,
-                const MwRefLayer *below, const MwRefLayer *above)
+typedef struct
 {
-  if (!dst || !src || !dst_grid || !src_grid ||
-      dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
-      cols < 1 || rows < 1 || !(zoom > 0.0))
-    return;
+  int band_h;
+  int dst_h;
+  int dst_w;
+  uint32_t * dst;
+  int draw_bg;
+  double zoom;
+  double ck_step;
+  const uint32_t * ck_rows;
+  int ck_w;
+  int cx0;
+  int cx1;
+  int cy0;
+  int cy1;
+  uint32_t bg_win;
+  double pan_x;
+  double pan_y;
+  const MwRefLayer * below;
+  const MwRefLayer * above;
+  double inv_zoom;
+  int vx0;
+  int vx1;
+  int vy0;
+  int vy1;
+  int n_vis;
+  const MwPrepQuad * quads;
+  const uint32_t * src;
+  int src_w;
+  int src_h;
+  double src_scale_x;
+  double src_scale_y;
+  double src_off_x;
+  double src_off_y;
+} MwRenderJob;
 
-  const double inv_zoom  = 1.0 / zoom;
-  const double src_off_x = pad_left * src_scale_x;
-  const double src_off_y = pad_top  * src_scale_y;
-  const int    n_quads   = cols * rows;
+static void
+mw_render_band (const void *ctx, int task)
+{
+  const MwRenderJob *job = ctx;
+  int band_h = job->band_h;
+  int dst_h = job->dst_h;
+  int dst_w = job->dst_w;
+  uint32_t * dst = job->dst;
+  int draw_bg = job->draw_bg;
+  double zoom = job->zoom;
+  double ck_step = job->ck_step;
+  const uint32_t * ck_rows = job->ck_rows;
+  int ck_w = job->ck_w;
+  int cx0 = job->cx0;
+  int cx1 = job->cx1;
+  int cy0 = job->cy0;
+  int cy1 = job->cy1;
+  uint32_t bg_win = job->bg_win;
+  double pan_x = job->pan_x;
+  double pan_y = job->pan_y;
+  const MwRefLayer * below = job->below;
+  const MwRefLayer * above = job->above;
+  double inv_zoom = job->inv_zoom;
+  int vx0 = job->vx0;
+  int vx1 = job->vx1;
+  int vy0 = job->vy0;
+  int vy1 = job->vy1;
+  int n_vis = job->n_vis;
+  const MwPrepQuad * quads = job->quads;
+  const uint32_t * src = job->src;
+  int src_w = job->src_w;
+  int src_h = job->src_h;
+  double src_scale_x = job->src_scale_x;
+  double src_scale_y = job->src_scale_y;
+  double src_off_x = job->src_off_x;
+  double src_off_y = job->src_off_y;
+  const int b = task;
 
-  if (s_quads_cap < (size_t) n_quads)
-    {
-      free (s_quads);
-      s_quads = (MwPrepQuad *) malloc ((size_t) n_quads * sizeof (MwPrepQuad));
-      s_quads_cap = s_quads ? (size_t) n_quads : 0;
-    }
-  if (!s_quads) return;
-  MwPrepQuad *quads = s_quads;
-
-  int n_vis = 0;
-  int vx0 = 0, vx1 = 0, vy0 = 0, vy1 = 0;  /* bbox of visible quads */
-  for (int qi = 0; qi < n_quads; qi++)
-    {
-      const int r  = qi / cols;
-      const int cc = qi % cols;
-      const int v00 =  r      * (cols + 1) + cc;
-      const int v10 =  r      * (cols + 1) + cc + 1;
-      const int v01 = (r + 1) * (cols + 1) + cc;
-      const int v11 = (r + 1) * (cols + 1) + cc + 1;
-
-      const double a1w  = pad_left + dst_grid[v00 * 2];
-      const double a2w  = pad_top  + dst_grid[v00 * 2 + 1];
-      const double dx10 = pad_left + dst_grid[v10 * 2];
-      const double dy10 = pad_top  + dst_grid[v10 * 2 + 1];
-      const double dx01 = pad_left + dst_grid[v01 * 2];
-      const double dy01 = pad_top  + dst_grid[v01 * 2 + 1];
-      const double dx11 = pad_left + dst_grid[v11 * 2];
-      const double dy11 = pad_top  + dst_grid[v11 * 2 + 1];
-
-      const double wminx = MW_MIN (MW_MIN (a1w, dx10), MW_MIN (dx01, dx11));
-      const double wmaxx = MW_MAX (MW_MAX (a1w, dx10), MW_MAX (dx01, dx11));
-      const double wminy = MW_MIN (MW_MIN (a2w, dy10), MW_MIN (dy01, dy11));
-      const double wmaxy = MW_MAX (MW_MAX (a2w, dy10), MW_MAX (dy01, dy11));
-
-      int bx0 = MW_MAX (0,         (int) floor (pan_x + zoom * wminx - 1.0));
-      int bx1 = MW_MIN (dst_w - 1, (int) ceil  (pan_x + zoom * wmaxx + 1.0));
-      int by0 = MW_MAX (0,         (int) floor (pan_y + zoom * wminy - 1.0));
-      int by1 = MW_MIN (dst_h - 1, (int) ceil  (pan_y + zoom * wmaxy + 1.0));
-      if (bx0 > bx1 || by0 > by1) continue;
-
-      MwPrepQuad *q = &quads[n_vis++];
-      q->qx[0] = pan_x + zoom * a1w;   q->qy[0] = pan_y + zoom * a2w;
-      q->qx[1] = pan_x + zoom * dx10;  q->qy[1] = pan_y + zoom * dy10;
-      q->qx[2] = pan_x + zoom * dx11;  q->qy[2] = pan_y + zoom * dy11;
-      q->qx[3] = pan_x + zoom * dx01;  q->qy[3] = pan_y + zoom * dy01;
-
-      q->a1w = a1w;
-      q->a2w = a2w;
-      q->b1  = dx10 - a1w;
-      q->c1  = dx01 - a1w;
-      q->d1  = a1w - dx10 + dx11 - dx01;
-      q->b2  = dy10 - a2w;
-      q->c2  = dy01 - a2w;
-      q->d2  = a2w - dy10 + dy11 - dy01;
-
-      q->A     = q->d2 * q->c1 - q->c2 * q->d1;
-      q->a_0   = fabs (q->A) < 1e-9;
-      q->fourA = 4.0 * q->A;
-      q->inv2A = q->a_0 ? 0.0 : (0.5 / q->A);
-      q->kBC   = -q->c2 * q->b1 + q->b2 * q->c1;
-
-      q->s00x = src_grid[v00 * 2]; q->s00y = src_grid[v00 * 2 + 1];
-      q->s10x = src_grid[v10 * 2]; q->s10y = src_grid[v10 * 2 + 1];
-      q->s01x = src_grid[v01 * 2]; q->s01y = src_grid[v01 * 2 + 1];
-      q->s11x = src_grid[v11 * 2]; q->s11y = src_grid[v11 * 2 + 1];
-
-      /* Rectangular source cell (e.g. uniform mesh): the bilinear map
-       * collapses to two independent lerp axes. */
-      q->src_is_rect = (fabs (q->s00x - q->s01x) < 1e-12 &&
-                        fabs (q->s10x - q->s11x) < 1e-12 &&
-                        fabs (q->s00y - q->s10y) < 1e-12 &&
-                        fabs (q->s01y - q->s11y) < 1e-12);
-
-      /* Accumulate the visible-quad bounding box for the composite pass. */
-      if (n_vis == 1)   /* first accepted quad (n_vis already incremented) */
-        {
-          vx0 = bx0; vx1 = bx1;
-          vy0 = by0; vy1 = by1;
-        }
-      else
-        {
-          if (bx0 < vx0) vx0 = bx0;
-          if (bx1 > vx1) vx1 = bx1;
-          if (by0 < vy0) vy0 = by0;
-          if (by1 > vy1) vy1 = by1;
-        }
-
-      q->bx0 = bx0; q->bx1 = bx1;
-      q->by0 = by0; q->by1 = by1;
-    }
-
-  uint32_t *ck_rows = NULL;
-  int cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0, ck_w = 0;
-  double ck_step = 16.0;
-  const uint32_t bg_win = 0xFF212124u;
-  const uint32_t ck_a   = 0xFFD9D9D9u;
-  const uint32_t ck_b   = 0xFFA6A6A6u;
-
-  if (draw_bg && show_checker)
-    {
-      cx0 = (int) floor (pan_x);
-      cx1 = (int) ceil  ((double) canvas_w * zoom + pan_x);
-      cy0 = (int) floor (pan_y);
-      cy1 = (int) ceil  ((double) canvas_h * zoom + pan_y);
-      if (cx0 < 0) cx0 = 0;
-      if (cx1 > dst_w) cx1 = dst_w;
-      if (cy0 < 0) cy0 = 0;
-      if (cy1 > dst_h) cy1 = dst_h;
-
-      while (ck_step * zoom < 5.0)
-        ck_step *= 2.0;
-
-      ck_w = cx1 - cx0;
-      if (ck_w > 0 && cy0 < cy1)
-        {
-          if (s_ck_rows_cap < (size_t) ck_w * 2u)
-            {
-              free (s_ck_rows);
-              s_ck_rows = (uint32_t *) malloc ((size_t) ck_w * 2u * sizeof (uint32_t));
-              s_ck_rows_cap = s_ck_rows ? (size_t) ck_w * 2u : 0;
-            }
-          ck_rows = s_ck_rows;
-          if (ck_rows)
-            {
-              double du = 1.0 / (zoom * ck_step);
-              double u  = (((double) cx0 + 0.5 - pan_x) / zoom) / ck_step;
-              for (int xx = 0; xx < ck_w; xx++, u += du)
-                {
-                  int cck = (int) floor (u);
-                  ck_rows[xx]        = (cck & 1) ? ck_b : ck_a;
-                  ck_rows[ck_w + xx] = (cck & 1) ? ck_a : ck_b;
-                }
-            }
-        }
-    }
-
-  /* One shared scanline-composite buffer for all bands; each band only
-   * touches its own [y0, y1) slice, so no locking is needed. */
-  if (draw_bg != 0 && n_vis > 0)
-    {
-      size_t need = (size_t) dst_w * (size_t) dst_h;
-      if (s_wbuf_cap < need)
-        {
-          free (s_wbuf);
-          s_wbuf = (uint32_t *) calloc (need, sizeof (uint32_t));
-          s_wbuf_cap = s_wbuf ? need : 0;
-        }
-      if (!s_wbuf) return;
-    }
-
-  int nbands = 1;
-#ifdef _OPENMP
-  nbands = omp_get_max_threads ();
-  if (nbands < 1) nbands = 1;
-  if (nbands > 16) nbands = 16;
-  if (nbands * 16 > dst_h)
-    nbands = (dst_h + 15) / 16;
-  if (nbands < 1) nbands = 1;
-#endif
-  int band_h = (dst_h + nbands - 1) / nbands;
-  if (band_h < 1) band_h = 1;
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-  for (int b = 0; b < nbands; b++)
-    {
       int y0 = b * band_h;
       int y1 = y0 + band_h;
       if (y1 > dst_h) y1 = dst_h;
-      if (y0 >= y1) continue;
+      if (y0 >= y1) return;
 
       const int bh = y1 - y0;
       uint32_t *wbuf = NULL;
@@ -1777,7 +1749,194 @@ mw_render_impl (uint32_t       *dst, int dst_w, int dst_h,
       if (above && above->src)
         mw_composite_ref_band (dst, dst_w, y0, y1, above,
                                zoom, pan_x, pan_y, inv_zoom);
+}
+
+static void
+mw_render_impl (uint32_t       *dst, int dst_w, int dst_h,
+                const uint32_t *src, int src_w, int src_h,
+                const double   *dst_grid,
+                const double   *src_grid,
+                int cols, int rows,
+                double pad_left, double pad_top,
+                double src_scale_x, double src_scale_y,
+                double zoom, double pan_x, double pan_y,
+                int draw_bg, int canvas_w, int canvas_h, int show_checker,
+                const MwRefLayer *below, const MwRefLayer *above)
+{
+  if (!dst || !src || !dst_grid || !src_grid ||
+      dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      cols < 1 || rows < 1 || !(zoom > 0.0))
+    return;
+
+  const double inv_zoom  = 1.0 / zoom;
+  const double src_off_x = pad_left * src_scale_x;
+  const double src_off_y = pad_top  * src_scale_y;
+  const int    n_quads   = cols * rows;
+
+  if (s_quads_cap < (size_t) n_quads)
+    {
+      free (s_quads);
+      s_quads = (MwPrepQuad *) malloc ((size_t) n_quads * sizeof (MwPrepQuad));
+      s_quads_cap = s_quads ? (size_t) n_quads : 0;
     }
+  if (!s_quads) return;
+  MwPrepQuad *quads = s_quads;
+
+  int n_vis = 0;
+  int vx0 = 0, vx1 = 0, vy0 = 0, vy1 = 0;  /* bbox of visible quads */
+  for (int qi = 0; qi < n_quads; qi++)
+    {
+      const int r  = qi / cols;
+      const int cc = qi % cols;
+      const int v00 =  r      * (cols + 1) + cc;
+      const int v10 =  r      * (cols + 1) + cc + 1;
+      const int v01 = (r + 1) * (cols + 1) + cc;
+      const int v11 = (r + 1) * (cols + 1) + cc + 1;
+
+      const double a1w  = pad_left + dst_grid[v00 * 2];
+      const double a2w  = pad_top  + dst_grid[v00 * 2 + 1];
+      const double dx10 = pad_left + dst_grid[v10 * 2];
+      const double dy10 = pad_top  + dst_grid[v10 * 2 + 1];
+      const double dx01 = pad_left + dst_grid[v01 * 2];
+      const double dy01 = pad_top  + dst_grid[v01 * 2 + 1];
+      const double dx11 = pad_left + dst_grid[v11 * 2];
+      const double dy11 = pad_top  + dst_grid[v11 * 2 + 1];
+
+      const double wminx = MW_MIN (MW_MIN (a1w, dx10), MW_MIN (dx01, dx11));
+      const double wmaxx = MW_MAX (MW_MAX (a1w, dx10), MW_MAX (dx01, dx11));
+      const double wminy = MW_MIN (MW_MIN (a2w, dy10), MW_MIN (dy01, dy11));
+      const double wmaxy = MW_MAX (MW_MAX (a2w, dy10), MW_MAX (dy01, dy11));
+
+      int bx0 = MW_MAX (0,         (int) floor (pan_x + zoom * wminx - 1.0));
+      int bx1 = MW_MIN (dst_w - 1, (int) ceil  (pan_x + zoom * wmaxx + 1.0));
+      int by0 = MW_MAX (0,         (int) floor (pan_y + zoom * wminy - 1.0));
+      int by1 = MW_MIN (dst_h - 1, (int) ceil  (pan_y + zoom * wmaxy + 1.0));
+      if (bx0 > bx1 || by0 > by1) continue;
+
+      MwPrepQuad *q = &quads[n_vis++];
+      q->qx[0] = pan_x + zoom * a1w;   q->qy[0] = pan_y + zoom * a2w;
+      q->qx[1] = pan_x + zoom * dx10;  q->qy[1] = pan_y + zoom * dy10;
+      q->qx[2] = pan_x + zoom * dx11;  q->qy[2] = pan_y + zoom * dy11;
+      q->qx[3] = pan_x + zoom * dx01;  q->qy[3] = pan_y + zoom * dy01;
+
+      q->a1w = a1w;
+      q->a2w = a2w;
+      q->b1  = dx10 - a1w;
+      q->c1  = dx01 - a1w;
+      q->d1  = a1w - dx10 + dx11 - dx01;
+      q->b2  = dy10 - a2w;
+      q->c2  = dy01 - a2w;
+      q->d2  = a2w - dy10 + dy11 - dy01;
+
+      q->A     = q->d2 * q->c1 - q->c2 * q->d1;
+      q->a_0   = fabs (q->A) < 1e-9;
+      q->fourA = 4.0 * q->A;
+      q->inv2A = q->a_0 ? 0.0 : (0.5 / q->A);
+      q->kBC   = -q->c2 * q->b1 + q->b2 * q->c1;
+
+      q->s00x = src_grid[v00 * 2]; q->s00y = src_grid[v00 * 2 + 1];
+      q->s10x = src_grid[v10 * 2]; q->s10y = src_grid[v10 * 2 + 1];
+      q->s01x = src_grid[v01 * 2]; q->s01y = src_grid[v01 * 2 + 1];
+      q->s11x = src_grid[v11 * 2]; q->s11y = src_grid[v11 * 2 + 1];
+
+      /* Rectangular source cell (e.g. uniform mesh): the bilinear map
+       * collapses to two independent lerp axes. */
+      q->src_is_rect = (fabs (q->s00x - q->s01x) < 1e-12 &&
+                        fabs (q->s10x - q->s11x) < 1e-12 &&
+                        fabs (q->s00y - q->s10y) < 1e-12 &&
+                        fabs (q->s01y - q->s11y) < 1e-12);
+
+      /* Accumulate the visible-quad bounding box for the composite pass. */
+      if (n_vis == 1)   /* first accepted quad (n_vis already incremented) */
+        {
+          vx0 = bx0; vx1 = bx1;
+          vy0 = by0; vy1 = by1;
+        }
+      else
+        {
+          if (bx0 < vx0) vx0 = bx0;
+          if (bx1 > vx1) vx1 = bx1;
+          if (by0 < vy0) vy0 = by0;
+          if (by1 > vy1) vy1 = by1;
+        }
+
+      q->bx0 = bx0; q->bx1 = bx1;
+      q->by0 = by0; q->by1 = by1;
+    }
+
+  uint32_t *ck_rows = NULL;
+  int cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0, ck_w = 0;
+  double ck_step = 16.0;
+  const uint32_t bg_win = 0xFF212124u;
+  const uint32_t ck_a   = 0xFFD9D9D9u;
+  const uint32_t ck_b   = 0xFFA6A6A6u;
+
+  if (draw_bg && show_checker)
+    {
+      cx0 = (int) floor (pan_x);
+      cx1 = (int) ceil  ((double) canvas_w * zoom + pan_x);
+      cy0 = (int) floor (pan_y);
+      cy1 = (int) ceil  ((double) canvas_h * zoom + pan_y);
+      if (cx0 < 0) cx0 = 0;
+      if (cx1 > dst_w) cx1 = dst_w;
+      if (cy0 < 0) cy0 = 0;
+      if (cy1 > dst_h) cy1 = dst_h;
+
+      while (ck_step * zoom < 5.0)
+        ck_step *= 2.0;
+
+      ck_w = cx1 - cx0;
+      if (ck_w > 0 && cy0 < cy1)
+        {
+          if (s_ck_rows_cap < (size_t) ck_w * 2u)
+            {
+              free (s_ck_rows);
+              s_ck_rows = (uint32_t *) malloc ((size_t) ck_w * 2u * sizeof (uint32_t));
+              s_ck_rows_cap = s_ck_rows ? (size_t) ck_w * 2u : 0;
+            }
+          ck_rows = s_ck_rows;
+          if (ck_rows)
+            {
+              double du = 1.0 / (zoom * ck_step);
+              double u  = (((double) cx0 + 0.5 - pan_x) / zoom) / ck_step;
+              for (int xx = 0; xx < ck_w; xx++, u += du)
+                {
+                  int cck = (int) floor (u);
+                  ck_rows[xx]        = (cck & 1) ? ck_b : ck_a;
+                  ck_rows[ck_w + xx] = (cck & 1) ? ck_a : ck_b;
+                }
+            }
+        }
+    }
+
+  /* One shared scanline-composite buffer for all bands; each band only
+   * touches its own [y0, y1) slice, so no locking is needed. */
+  if (draw_bg != 0 && n_vis > 0)
+    {
+      size_t need = (size_t) dst_w * (size_t) dst_h;
+      if (s_wbuf_cap < need)
+        {
+          free (s_wbuf);
+          s_wbuf = (uint32_t *) calloc (need, sizeof (uint32_t));
+          s_wbuf_cap = s_wbuf ? need : 0;
+        }
+      if (!s_wbuf) return;
+    }
+
+  int nbands = 1;
+  nbands = (int) g_get_num_processors ();
+  if (nbands < 1) nbands = 1;
+  if (nbands > 16) nbands = 16;
+  if (nbands * 16 > dst_h)
+    nbands = (dst_h + 15) / 16;
+  if (nbands < 1) nbands = 1;
+  int band_h = (dst_h + nbands - 1) / nbands;
+  if (band_h < 1) band_h = 1;
+
+{
+    const MwRenderJob job = { band_h, dst_h, dst_w, dst, draw_bg, zoom, ck_step, ck_rows, ck_w, cx0, cx1, cy0, cy1, bg_win, pan_x, pan_y, below, above, inv_zoom, vx0, vx1, vy0, vy1, n_vis, quads, src, src_w, src_h, src_scale_x, src_scale_y, src_off_x, src_off_y };
+    mw_parallel_for (nbands, 0, mw_render_band, &job);
+  }
 }
 
 /* Backward warp into ARGB32 buffer sized to the on-screen widget. */
@@ -1852,26 +2011,30 @@ mesh_preview_render_vp (uint32_t       *dst, int dst_w, int dst_h,
                   1, canvas_w, canvas_h, show_checker, NULL, NULL);
 }
 
-/* Windowed Gaussian RBF: orig_grid + pins -> out_grid. */
-MW_EXPORT void
-mesh_rbf_build (const double *orig_grid, int n_verts,
-                const double *pins, int n_pins,
-                double sigma, double *out_grid)
+typedef struct
 {
-  if (n_pins <= 0)
-    {
-      memcpy (out_grid, orig_grid, (size_t) n_verts * 2 * sizeof (double));
-      return;
-    }
-  const double R         = sigma * 2.5;
-  const double R2        = R * R;
-  const double inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
+  const double * orig_grid;
+  const double * pins;
+  int n_pins;
+  double R;
+  double R2;
+  double inv_2sig2;
+  double * out_grid;
+} MwRbfJob;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n_verts * n_pins >= 8192)
-#endif
-  for (int i = 0; i < n_verts; i++)
-    {
+static void
+mw_rbf_vertex (const void *ctx, int task)
+{
+  const MwRbfJob *job = ctx;
+  const double * orig_grid = job->orig_grid;
+  const double * pins = job->pins;
+  int n_pins = job->n_pins;
+  double R = job->R;
+  double R2 = job->R2;
+  double inv_2sig2 = job->inv_2sig2;
+  double * out_grid = job->out_grid;
+  const int i = task;
+
       const double ox = orig_grid[i * 2];
       const double oy = orig_grid[i * 2 + 1];
       double sw = 0.0, sdx = 0.0, sdy = 0.0;
@@ -1905,7 +2068,28 @@ mesh_rbf_build (const double *orig_grid, int n_verts,
           out_grid[i * 2]     = ox;
           out_grid[i * 2 + 1] = oy;
         }
+}
+
+/* Windowed Gaussian RBF: orig_grid + pins -> out_grid. */
+MW_EXPORT void
+mesh_rbf_build (const double *orig_grid, int n_verts,
+                const double *pins, int n_pins,
+                double sigma, double *out_grid)
+{
+  if (n_pins <= 0)
+    {
+      memcpy (out_grid, orig_grid, (size_t) n_verts * 2 * sizeof (double));
+      return;
     }
+  const double R         = sigma * 2.5;
+  const double R2        = R * R;
+  const double inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
+
+{
+    const MwRbfJob job = { orig_grid, pins, n_pins, R, R2, inv_2sig2, out_grid };
+    mw_parallel_for (n_verts, n_verts * n_pins >= 2 * MW_MIN_WORK ? 0 : 1,
+                     mw_rbf_vertex, &job);
+  }
 }
 
 /* Index of the cell (0..n-1) of axis `a` (n+1 entries) containing x. */
@@ -1917,22 +2101,34 @@ mw_find_cell (const double *a, int n, double x)
   return i;
 }
 
-/* Position-based grid resample. Each new vertex sits at source position
- * (new_xs[c], new_ys[r]); its warped location is bilinearly interpolated
- * from the old mesh at that same source position. All four axes must be
- * strictly increasing and span the same extent. For evenly spaced axes this
- * is identical to the previous index-space resample. */
-MW_EXPORT void
-mesh_resample_grid (const double *old_grid, int old_cols, int old_rows,
-                    const double *old_xs, const double *old_ys,
-                    double *new_grid, int new_cols, int new_rows,
-                    const double *new_xs, const double *new_ys)
+typedef struct
 {
-#ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if ((new_rows + 1) * (new_cols + 1) >= 4096)
-#endif
-  for (int r = 0; r <= new_rows; r++)
-    for (int c = 0; c <= new_cols; c++)
+  const double * old_grid;
+  int old_cols;
+  int old_rows;
+  const double * old_xs;
+  const double * old_ys;
+  double * new_grid;
+  int new_cols;
+  const double * new_xs;
+  const double * new_ys;
+} MwResampleJob;
+
+static void
+mw_resample_row (const void *ctx, int r)
+{
+  const MwResampleJob *job = ctx;
+  const double * old_grid = job->old_grid;
+  int old_cols = job->old_cols;
+  int old_rows = job->old_rows;
+  const double * old_xs = job->old_xs;
+  const double * old_ys = job->old_ys;
+  double * new_grid = job->new_grid;
+  int new_cols = job->new_cols;
+  const double * new_xs = job->new_xs;
+  const double * new_ys = job->new_ys;
+
+  for (int c = 0; c <= new_cols; c++)
       {
         const double nx = new_xs[c];
         const double ny = new_ys[r];
@@ -1956,26 +2152,49 @@ mesh_resample_grid (const double *old_grid, int old_cols, int old_rows,
       }
 }
 
-/* Laplacian smoothing. xs/ys (source line positions, may be NULL = even)
- * make the neighbour average spacing-aware: a vertex relaxes toward the point
- * that sits at its own source parameter between its two neighbours, so an
- * unwarped non-uniform mesh is a fixed point. For even spacing t == 0.5 and
- * the result equals the previous 4-neighbour average. */
+/* Position-based grid resample. Each new vertex sits at source position
+ * (new_xs[c], new_ys[r]); its warped location is bilinearly interpolated
+ * from the old mesh at that same source position. All four axes must be
+ * strictly increasing and span the same extent. For evenly spaced axes this
+ * is identical to the previous index-space resample. */
 MW_EXPORT void
-mesh_smooth_grid (double *grid, int cols, int rows,
-                  double factor, int lock_boundary,
-                  const double *xs, const double *ys)
+mesh_resample_grid (const double *old_grid, int old_cols, int old_rows,
+                    const double *old_xs, const double *old_ys,
+                    double *new_grid, int new_cols, int new_rows,
+                    const double *new_xs, const double *new_ys)
 {
-  const size_t bytes = (size_t)(cols + 1) * (rows + 1) * 2 * sizeof (double);
-  double *src = malloc (bytes);
-  if (!src) return;
-  memcpy (src, grid, bytes);
+{
+    const MwResampleJob job = { old_grid, old_cols, old_rows, old_xs, old_ys, new_grid, new_cols, new_xs, new_ys };
+    mw_parallel_for (new_rows + 1, (new_rows + 1) * (new_cols + 1) >= MW_MIN_WORK ? 0 : 1, mw_resample_row, &job);
+  }
+}
 
-#ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if ((rows + 1) * (cols + 1) >= 4096)
-#endif
-  for (int r = 0; r <= rows; r++)
-    for (int c = 0; c <= cols; c++)
+typedef struct
+{
+  double * grid;
+  const double * src;
+  int cols;
+  int rows;
+  double factor;
+  int lock_boundary;
+  const double * xs;
+  const double * ys;
+} MwSmoothJob;
+
+static void
+mw_smooth_row (const void *ctx, int r)
+{
+  const MwSmoothJob *job = ctx;
+  double * grid = job->grid;
+  const double * src = job->src;
+  int cols = job->cols;
+  int rows = job->rows;
+  double factor = job->factor;
+  int lock_boundary = job->lock_boundary;
+  const double * xs = job->xs;
+  const double * ys = job->ys;
+
+  for (int c = 0; c <= cols; c++)
       {
         const int boundary = (r == 0 || r == rows || c == 0 || c == cols);
         if (boundary && lock_boundary) continue;
@@ -2024,6 +2243,27 @@ mesh_smooth_grid (double *grid, int cols, int rows,
         grid[k*2]     = (1.0 - factor) * src[k*2]     + factor * ax;
         grid[k*2 + 1] = (1.0 - factor) * src[k*2 + 1] + factor * ay;
       }
+}
+
+/* Laplacian smoothing. xs/ys (source line positions, may be NULL = even)
+ * make the neighbour average spacing-aware: a vertex relaxes toward the point
+ * that sits at its own source parameter between its two neighbours, so an
+ * unwarped non-uniform mesh is a fixed point. For even spacing t == 0.5 and
+ * the result equals the previous 4-neighbour average. */
+MW_EXPORT void
+mesh_smooth_grid (double *grid, int cols, int rows,
+                  double factor, int lock_boundary,
+                  const double *xs, const double *ys)
+{
+  const size_t bytes = (size_t)(cols + 1) * (rows + 1) * 2 * sizeof (double);
+  double *src = malloc (bytes);
+  if (!src) return;
+  memcpy (src, grid, bytes);
+
+{
+    const MwSmoothJob job = { grid, src, cols, rows, factor, lock_boundary, xs, ys };
+    mw_parallel_for (rows + 1, (rows + 1) * (cols + 1) >= MW_MIN_WORK ? 0 : 1, mw_smooth_row, &job);
+  }
   free (src);
 }
 
@@ -2048,23 +2288,34 @@ mw_coons_edge (double p0x, double p0y, double p1x, double p1y,
   *outy = b0 * p0y + b1 * cy1 + b2 * cy2 + b3 * p1y;
 }
 
-MW_EXPORT void
-mesh_coons_tessellate (const double *grid, const double *handles,
-                       int cols, int rows, int subdiv, double *out_grid)
+typedef struct
 {
-  if (!grid || !handles || !out_grid || cols < 1 || rows < 1)
-    return;
-  if (subdiv < 1) subdiv = 1;
-  const int stride = cols + 1;
-  const int W = cols * subdiv + 1;
-  const int H = rows * subdiv + 1;
-  const double inv_s = 1.0 / (double) subdiv;
+  const double * grid;
+  const double * handles;
+  int cols;
+  int rows;
+  int subdiv;
+  int stride;
+  int W;
+  double inv_s;
+  double * out_grid;
+} MwCoonsJob;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) collapse(2)
-#endif
-  for (int gy = 0; gy < H; gy++)
-    {
+static void
+mw_coons_row (const void *ctx, int task)
+{
+  const MwCoonsJob *job = ctx;
+  const double * grid = job->grid;
+  const double * handles = job->handles;
+  int cols = job->cols;
+  int rows = job->rows;
+  int subdiv = job->subdiv;
+  int stride = job->stride;
+  int W = job->W;
+  double inv_s = job->inv_s;
+  double * out_grid = job->out_grid;
+  const int gy = task;
+
       int r = gy / subdiv; if (r >= rows) r = rows - 1;
       double v = (gy - r * subdiv) * inv_s;
       for (int gx = 0; gx < W; gx++)
@@ -2115,28 +2366,42 @@ mesh_coons_tessellate (const double *grid, const double *handles,
           out_grid[2 * (gy * W + gx) + 1] = ((1.0 - v) * topy + v * boty
                                              + (1.0 - u) * lfty + u * rgty - by);
         }
-    }
+}
+
+MW_EXPORT void
+mesh_coons_tessellate (const double *grid, const double *handles,
+                       int cols, int rows, int subdiv, double *out_grid)
+{
+  if (!grid || !handles || !out_grid || cols < 1 || rows < 1)
+    return;
+  if (subdiv < 1) subdiv = 1;
+  const int stride = cols + 1;
+  const int W = cols * subdiv + 1;
+  const int H = rows * subdiv + 1;
+  const double inv_s = 1.0 / (double) subdiv;
+
+{
+    const MwCoonsJob job = { grid, handles, cols, rows, subdiv, stride, W, inv_s, out_grid };
+    mw_parallel_for (H, (size_t) W * H >= MW_MIN_WORK ? 0 : 1, mw_coons_row, &job);
+  }
 }
 
 /* ABI version of the ctypes-visible functions. Python refuses to load a core
  * older than it expects.
  * v2: xs/ys-aware resample + smooth.
- * v3: mesh_coons_tessellate (C Coons patch, OpenMP-parallel). */
+ * v3: mesh_coons_tessellate (C Coons patch, multithreaded). */
 MW_EXPORT int
 mesh_core_abi (void)
 {
   return 3;
 }
 
-/* Diagnostic: return number of OpenMP threads available at runtime. */
+/* Diagnostic: number of threads the parallel loops use. The name is kept
+ * because mesh-warp.py calls it. */
 MW_EXPORT int
 mesh_omp_max_threads (void)
 {
-#ifdef _OPENMP
-  return omp_get_max_threads ();
-#else
-  return 0;
-#endif
+  return MIN ((int) g_get_num_processors (), Mw_MAX_HELPERS + 1);
 }
 
 #endif
